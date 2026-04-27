@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Call Recording Dashboard</title>
+  
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>
+  <rect width='100' height='100' rx='20' fill='%232563eb'/>
+  <text x='50%' y='60%' text-anchor='middle' font-size='55' fill='white'>🎧</text>
+</svg>">
+
+  <!-- Flatpickr -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/themes/material_blue.css">
+  <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
+
+  <style>
+    body {
+      font-family: "Inter", "Segoe UI";
+      background: #f3f6fb;
+      margin: 0;
+    }
+
+    .header {
+      background: linear-gradient(135deg, #2563eb, #1e40af);
+      color: white;
+      padding: 20px 30px;
+      font-size: 20px;
+      font-weight: 600;
+    }
+
+    .container {
+      max-width: 1100px;
+      margin: auto;
+      padding: 25px;
+    }
+
+    .card {
+      background: white;
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: 0 8px 25px rgba(0,0,0,0.06);
+    }
+
+    textarea {
+      width: 100%;
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid #e2e8f0;
+    }
+
+    .date-picker-wrapper {
+      margin-top: 15px;
+    }
+
+    #date_range {
+      width: 260px;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid #e2e8f0;
+      background: #f8fafc;
+      cursor: pointer;
+    }
+
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 15px;
+    }
+
+    button {
+      flex: 1;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .primary { background: #2563eb; color: white; }
+    .secondary { background: #e2e8f0; }
+
+    .summary {
+      display: flex;
+      gap: 15px;
+      margin: 20px 0;
+    }
+
+    .summary-card {
+      flex: 1;
+      background: white;
+      padding: 15px;
+      border-radius: 10px;
+      text-align: center;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+    }
+
+    .result-card {
+      background: white;
+      border-radius: 12px;
+      padding: 15px;
+      margin-top: 12px;
+      box-shadow: 0 5px 18px rgba(0,0,0,0.05);
+    }
+
+    .status {
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 6px;
+    }
+
+    .found { background: #dcfce7; color: #16a34a; }
+    .notfound { background: #fee2e2; color: #dc2626; }
+
+    audio { width:100%; margin-top:10px; }
+
+    .copy-btn {
+      margin-top: 8px;
+      padding: 6px 10px;
+      background: #e2e8f0;
+      border: none;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+
+<body>
+
+<div class="header">Call Recording Dashboard</div>
+
+<div class="container">
+
+  <div class="card">
+    <textarea id="docids" rows="5" placeholder="Enter docids line by line"></textarea>
+
+    <div class="date-picker-wrapper">
+      <label><b>Date Range</b></label><br>
+      <input type="text" id="date_range" placeholder="Select date range">
+    </div>
+
+    <div class="actions">
+      <button class="primary" onclick="start()">Search</button>
+      <button class="secondary" onclick="downloadCSV()">Download CSV</button>
+    </div>
+  </div>
+
+  <div id="summary" class="summary"></div>
+  <div id="result"></div>
+
+</div>
+
+<script>
+
+const CALL_API = "http://192.168.8.121:8082/jdboxNode/dashboard/fetchFilteredCallData";
+const COMPANY_API = "http://192.168.8.12:9001/web_services/CompanyDetails.php";
+
+let csvData = [];
+let selectedDates = { from: "", to: "" };
+
+// 📅 Flatpickr init
+flatpickr("#date_range", {
+  mode: "range",
+  dateFormat: "Y-m-d",
+  defaultDate: [new Date().fp_incr(-2), new Date()],
+  onClose: function(arr){
+    if(arr.length === 2){
+      selectedDates.from = format(arr[0]);
+      selectedDates.to = format(arr[1]);
+    }
+  }
+});
+
+function format(d){
+  return d.toISOString().split("T")[0];
+}
+
+// concurrency helper
+async function runWithLimit(tasks, limit=5){
+  let i=0, results=[];
+  async function worker(){
+    while(i<tasks.length){
+      let idx=i++;
+      results[idx]=await tasks[idx]();
+    }
+  }
+  await Promise.all(Array(Math.min(limit,tasks.length)).fill(0).map(worker));
+  return results;
+}
+
+// clean numbers
+function getNumbers(text){
+  if(!text) return [];
+  const cleaned = text.replace(/[^\d,]/g,"");
+  return [...new Set(cleaned.split(",").map(n=>{
+    if(n.length===12 && n.startsWith("91")) return n.slice(2);
+    return n;
+  }).filter(n=>n.length===10))];
+}
+
+// summary
+function renderSummary(total, found, notFound){
+  const percent = total ? ((found/total)*100).toFixed(1) : 0;
+
+  document.getElementById("summary").innerHTML = `
+    <div class="summary-card">Total<br><b>${total}</b></div>
+    <div class="summary-card" style="color:green">Found<br><b>${found}</b></div>
+    <div class="summary-card" style="color:red">Not Found<br><b>${notFound}</b></div>
+    <div class="summary-card">Success %<br><b>${percent}%</b></div>
+  `;
+}
+
+// MAIN
+async function start(){
+
+  csvData = [];
+
+  const raw = document.getElementById("docids").value;
+  const from = selectedDates.from;
+  const to = selectedDates.to;
+
+  if(!from || !to){
+    alert("Select date range");
+    return;
+  }
+
+  const docids = raw.split("\n").map(d=>d.trim()).filter(Boolean);
+
+  const tasks = docids.map(id => async () => {
+    const result = await processDocid(id, from, to);
+    return { id, result };
+  });
+
+  const results = await runWithLimit(tasks,5);
+
+  const total = results.length;
+  const found = results.filter(r=>r.result).length;
+  const notFound = total - found;
+
+  renderSummary(total, found, notFound);
+
+  let html = `<h3>✅ Found (${found})</h3>`;
+
+  results.forEach(r=>{
+    if(r.result){
+      html += `<div class="result-card">
+        <b>${r.id}</b> <span class="status found">FOUND</span>
+        ${r.result.html}
+      </div>`;
+    } else {
+      csvData.push({ docid:r.id, mobile:"", date:"", media:"", disconnected:"", entry_date:"", status:"NOT FOUND" });
+    }
+  });
+
+  html += `<h3>❌ Not Found (${notFound})</h3>`;
+
+  results.forEach(r=>{
+    if(!r.result){
+      html += `<div class="result-card">
+        <b>${r.id}</b> <span class="status notfound">NOT FOUND</span>
+      </div>`;
+    }
+  });
+
+  document.getElementById("result").innerHTML = html;
+}
+
+// PROCESS
+async function processDocid(id, from, to){
+
+  try{
+    const res = await fetch(`${COMPANY_API}?docid=${id}`);
+    const data = await res.json();
+
+    const companyData = data[id];
+    if(!companyData) return null;
+
+    const nums = getNumbers(companyData.mobile_display);
+
+    const tasks = nums.map(m => async () => await search(id,m,from,to));
+    const results = await runWithLimit(tasks,3);
+
+    const found = results.find(r=>r);
+
+    if(found){
+      csvData.push({
+        docid:id,
+        mobile:found.mobile,
+        date:found.date,
+        media:found.media,
+        disconnected:found.disconnected,
+        entry_date:found.entry_date,
+        status:"FOUND"
+      });
+    }
+
+    return found;
+
+  }catch(e){}
+
+  return null;
+}
+
+// SEARCH
+async function search(id, mobile, from, to){
+
+  const slots = [
+    ["07:00:00","11:00:00"],
+    ["11:00:00","15:00:00"],
+    ["15:00:00","19:00:00"],
+    ["19:00:00","23:00:00"]
+  ];
+
+  let d = new Date(from);
+  const end = new Date(to);
+
+  while(d <= end){
+
+    const date = d.toISOString().split("T")[0];
+
+    const slotTasks = slots.map(s => async () => {
+
+      const payload = {
+        start_time: `${date} ${s[0]}`,
+        end_time: `${date} ${s[1]}`,
+        dialer_city: "bangalore",
+        filter_type: "contract_id+service_id+call_cli_text",
+        contract_id: id,
+        service_id: [286],
+        call_cli_text: [mobile]
+      };
+
+      try{
+        const res = await fetch(CALL_API,{
+          method:"POST",
+          headers:{ "Content-Type":"application/json" },
+          body: JSON.stringify(payload)
+        });
+
+        const data = await res.json();
+        let records = data.data || data || [];
+
+        for(let r of records){
+          if(r.media_path && r.call_disposition==="ANSWERED"){
+            return {
+              html: `
+                <div>Mobile: ${mobile}</div>
+                <div>Date: ${date}</div>
+                <div>Disconnected: ${r.call_peer_disconnected}</div>
+                <div>Entry: ${r.entry_date}</div>
+                <audio controls src="${r.media_path}"></audio>
+                <a href="${r.media_path}" target="_blank">${r.media_path}</a>
+                <button class="copy-btn" onclick="navigator.clipboard.writeText('${r.media_path}')">Copy</button>
+              `,
+              mobile,
+              date,
+              media:r.media_path,
+              disconnected:r.call_peer_disconnected,
+              entry_date:r.entry_date
+            };
+          }
+        }
+
+      }catch(e){}
+
+      return null;
+    });
+
+    const results = await runWithLimit(slotTasks,2);
+    const found = results.find(r=>r);
+
+    if(found) return found;
+
+    d.setDate(d.getDate()+1);
+  }
+
+  return null;
+}
+
+// CSV
+function downloadCSV(){
+  let csv = "DocID,Mobile,Date,Media,Disconnected,Entry Date,Status\n";
+  csvData.forEach(r=>{
+    csv += `${r.docid},${r.mobile},${r.date},${r.media},${r.disconnected},${r.entry_date},${r.status}\n`;
+  });
+
+  const blob = new Blob([csv],{type:"text/csv"});
+  const url = URL.createObjectURL(blob);
+
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "recordings.csv";
+  a.click();
+}
+
+</script>
+
+</body>
+</html>
